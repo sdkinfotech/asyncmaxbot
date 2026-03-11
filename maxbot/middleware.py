@@ -6,7 +6,11 @@ import asyncio
 import time
 from abc import ABC, abstractmethod
 from typing import Callable, List, Optional, Any, Dict, Awaitable
-from loguru import logger
+try:
+    from loguru import logger
+except ImportError:
+    from logging import getLogger
+    logger = getLogger(__name__)
 
 from .max_types import Context
 
