@@ -5,7 +5,11 @@
 import asyncio
 import aiohttp
 from typing import Optional, Dict, Any, List, BinaryIO, Union, TYPE_CHECKING
-from loguru import logger
+try:
+    from loguru import logger
+except ImportError:
+    from logging import getLogger
+    logger = getLogger(__name__)
 import os
 import mimetypes
 import time

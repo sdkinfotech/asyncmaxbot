@@ -4,8 +4,13 @@
 
 import asyncio
 from typing import Callable, List, Optional, Union, TYPE_CHECKING, Coroutine, Any, Dict
-from loguru import logger
-from logging import getLogger
+try:
+    from loguru import logger
+except ImportError:
+    from logging import getLogger
+    logger = getLogger(__name__)
+else:
+    from logging import getLogger
 
 if TYPE_CHECKING:
     from .bot import Bot

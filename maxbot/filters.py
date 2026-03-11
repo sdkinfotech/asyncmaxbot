@@ -5,7 +5,11 @@
 from abc import ABC, abstractmethod
 from typing import Callable, Union, List, Any, Optional, Pattern
 import re
-from loguru import logger
+try:
+    from loguru import logger
+except ImportError:
+    from logging import getLogger
+    logger = getLogger(__name__)
 from .max_types import Context
 
 class BaseFilter(ABC):
