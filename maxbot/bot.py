@@ -10,7 +10,6 @@ import os
 import mimetypes
 import time
 import urllib.parse
-import base64
 import json
 from io import BytesIO
 
@@ -60,25 +59,28 @@ class Bot:
         """Убеждается что сессия создана"""
         if not self.session:
             self.session = aiohttp.ClientSession()
+
+    def _auth_headers(self) -> Dict[str, str]:
+        """Токен только в заголовке (query access_token больше не поддерживается API MAX)."""
+        return {'Authorization': self.token}
     
     async def _make_request(self, method: str, path: str, params: Optional[Dict] = None, json: Optional[Dict] = None) -> Dict[str, Any]:
         """
         Внутренний метод для выполнения запросов к API.
 
-        Автоматически добавляет `access_token` и обрабатывает ошибки.
+        Передаёт токен в заголовке Authorization (см. документацию MAX API).
         """
         if not self.session:
             raise RuntimeError("Session is not created. Use 'async with bot:' context manager.")
 
-        # Добавляем токен во все запросы
         request_params = params.copy() if params else {}
-        request_params['access_token'] = self.token
+        headers = self._auth_headers()
         
         try:
             url = f"{self.BASE_URL}/{path}"
-            logger.debug(f"Making request: {method} {url} | params={request_params} | json={json}")
+            logger.debug(f"Making request: {method} {url} | params={request_params} | json={json} | headers={headers}")
             
-            async with self.session.request(method, url, params=request_params, json=json) as response:
+            async with self.session.request(method, url, params=request_params, json=json, headers=headers) as response:
                 logger.debug(f"Response status: {response.status}")
                 logger.debug(f"Response headers: {response.headers}")
                 text = await response.text()
@@ -95,6 +97,39 @@ class Bot:
         except Exception as e:
             logger.error(f"An unexpected error occurred during request: {e}")
             raise
+
+    async def _post_messages(self, params: Dict[str, Any], json_data: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        POST /messages с повторными попытками при attachment.not.ready (обработка вложения на стороне MAX).
+        """
+        if not self.session:
+            raise RuntimeError("Session is not created. Use 'async with bot:' context manager.")
+        url = f"{self.BASE_URL}/messages"
+        headers = self._auth_headers()
+        backoff = 0.5
+        max_retries = 10
+        for attempt in range(max_retries):
+            async with self.session.post(url, params=params, json=json_data, headers=headers) as response:
+                text = await response.text()
+                if response.status < 400:
+                    return json.loads(text) if text else {}
+                err_body: Dict[str, Any] = {}
+                if text:
+                    try:
+                        err_body = json.loads(text)
+                    except json.JSONDecodeError:
+                        pass
+                if err_body.get('code') == 'attachment.not.ready' and attempt < max_retries - 1:
+                    logger.info(
+                        f"attachment.not.ready, повтор через {backoff}s "
+                        f"(попытка {attempt + 1}/{max_retries})"
+                    )
+                    await asyncio.sleep(backoff)
+                    backoff = min(backoff * 2, 16.0)
+                    continue
+                logger.error(f"POST messages failed: {response.status} {text}")
+                response.raise_for_status()
+        raise RuntimeError("POST /messages: исчерпаны попытки")
     
     async def get_me(self) -> Dict[str, Any]:
         """
@@ -121,14 +156,17 @@ class Bot:
         params = {
             'limit': limit,
             'timeout': timeout,
-            'access_token': self.token
         }
         if offset:
             params['marker'] = offset
             
         try:
             logger.debug(f"Making request to updates with params: {params}")
-            async with self.session.get(f"{self.BASE_URL}/updates", params=params) as response:
+            async with self.session.get(
+                f"{self.BASE_URL}/updates",
+                params=params,
+                headers=self._auth_headers(),
+            ) as response:
                 logger.debug(f"Response status: {response.status}")
                 text = await response.text()
                 logger.debug(f"Response text: {text}")
@@ -205,7 +243,7 @@ class Bot:
             }]
             payload['attachments'] = attachments
             
-        return await self._make_request('POST', 'messages', params=params, json=payload)
+        return await self._post_messages(params, payload)
 
     async def edit_message(self, message_id: str, text: str, reply_markup: Optional[Any] = None, **kwargs) -> Dict[str, Any]:
         """
@@ -341,11 +379,14 @@ class Bot:
     # === МЕТОДЫ ЗАГРУЗКИ ФАЙЛОВ ===
     
     async def _upload_file(self, file: Union[str, BinaryIO, bytes], file_type: str, **kwargs) -> Dict[str, Any]:
-        """Внутренний метод для загрузки файлов на сервер."""
+        """
+        Двухшаговая загрузка по документации MAX:
+        1) POST /uploads?type=... — получить url (и опционально token для video/audio);
+        2) POST на url с multipart, поле data — файл; ответ JSON — payload для вложения в POST /messages.
+        """
         if not self.session:
             raise RuntimeError("Session not initialized. Use async context manager.")
-        
-        # Определяем тип файла
+
         if isinstance(file, str):
             if not os.path.exists(file):
                 raise FileNotFoundError(f"File not found: {file}")
@@ -361,24 +402,51 @@ class Bot:
             file_data = file.read()
             filename = kwargs.get('filename', 'file')
             mime_type = kwargs.get('mime_type')
-        
-        data = aiohttp.FormData()
-        data.add_field('file', file_data, filename=filename, content_type=mime_type)
-        # type только в params!
-        params = {'access_token': self.token, 'type': file_type}
-        
-        # Добавляем дополнительные параметры (кроме type, filename, mime_type)
-        for key, value in kwargs.items():
-            if key not in ['filename', 'mime_type']:
-                params[key] = str(value)
-        
-        url = f"{self.BASE_URL}/uploads"
+
+        content_type = mime_type or 'application/octet-stream'
+        uploads_url = f"{self.BASE_URL}/uploads"
+        slot_params = {'type': file_type}
+
         try:
-            async with self.session.post(url, params=params, data=data) as response:
+            async with self.session.post(
+                uploads_url,
+                params=slot_params,
+                headers=self._auth_headers(),
+            ) as response:
                 response.raise_for_status()
-                result = await response.json()
-                logger.debug(f"Upload response: {result}")
-                return result
+                slot = await response.json()
+                logger.debug(f"Upload slot response: {slot}")
+
+            upload_url = slot.get('url')
+            if not upload_url:
+                raise ValueError(f"Ответ /uploads без поля url: {slot}")
+
+            form = aiohttp.FormData()
+            form.add_field('data', file_data, filename=filename, content_type=content_type)
+
+            async with self.session.post(
+                upload_url,
+                data=form,
+                headers=self._auth_headers(),
+            ) as response:
+                response.raise_for_status()
+                body_text = await response.text()
+                if not body_text.strip():
+                    payload: Dict[str, Any] = {}
+                else:
+                    try:
+                        payload = json.loads(body_text)
+                    except json.JSONDecodeError:
+                        logger.warning(
+                            f"Ответ загрузки по url не JSON (первые 200 символов): {body_text[:200]!r}"
+                        )
+                        payload = {}
+
+            if 'token' not in payload and slot.get('token'):
+                payload = {**payload, 'token': slot['token']}
+
+            logger.debug(f"Upload complete payload for attachment: {payload}")
+            return payload
         except aiohttp.ClientError as e:
             logger.error(f"File upload failed: {e}")
             raise
@@ -431,7 +499,7 @@ class Bot:
         :param kwargs: Дополнительные параметры.
         :return: Словарь с URL и ID загруженного файла.
         """
-        return await self._upload_file(file, 'sticker', **kwargs)
+        return await self._upload_file(file, 'image', **kwargs)
     
     async def download_file(self, file_id: str, save_path: Optional[str] = None) -> Union[bytes, str]:
         """
@@ -443,11 +511,10 @@ class Bot:
         """
         await self._ensure_session()
         
-        params = {'access_token': self.token, 'file_id': file_id}
         url = f"{self.BASE_URL}/files/{file_id}"
         
         try:
-            async with self.session.get(url, params=params) as response:
+            async with self.session.get(url, headers=self._auth_headers()) as response:
                 response.raise_for_status()
                 file_data = await response.read()
                 
@@ -583,7 +650,7 @@ class Bot:
         if not params.get('chat_id') and not params.get('user_id'):
             raise ValueError("Either user_id or chat_id must be provided")
         
-        return await self._make_request('POST', 'messages', params=params, json=data)
+        return await self._post_messages(params, data)
 
     async def send_photo(self, photo: Union[str, BinaryIO, bytes, Dict],
                         user_id: Optional[int] = None, chat_id: Optional[int] = None,
@@ -596,24 +663,7 @@ class Bot:
             # Иначе считаем что это payload
             attachment_payload = photo
         else:
-            upload_result = await self.upload_image(photo, **kwargs)
-            # Формируем payload как в реальном API: photo_id + token
-            payload = {}
-            if 'photo_id' in upload_result:
-                payload['photo_id'] = upload_result['photo_id']
-            elif 'url' in upload_result and 'photoIds=' in upload_result['url']:
-                # Извлекаем photo_id из URL и декодируем
-                photo_id_encoded = upload_result['url'].split('photoIds=')[1]
-                try:
-                    photo_id_decoded = base64.b64decode(photo_id_encoded + '==').decode('utf-8')
-                    payload['photo_id'] = int(photo_id_decoded)
-                except:
-                    payload['photo_id'] = photo_id_encoded
-            if 'token' in upload_result:
-                payload['token'] = upload_result['token']
-            if 'url' in upload_result:
-                payload['url'] = upload_result['url']
-            attachment_payload = payload
+            attachment_payload = await self.upload_image(photo, **kwargs)
         
         params = {'chat_id': chat_id} if chat_id is not None else {'user_id': user_id}
         if not params.get('chat_id') and not params.get('user_id'):
@@ -624,7 +674,7 @@ class Bot:
         if caption:
             data['text'] = caption
         
-        return await self._make_request('POST', 'messages', params=params, json=data)
+        return await self._post_messages(params, data)
 
     async def send_video(self, video: Union[str, BinaryIO, bytes, Dict],
                         user_id: Optional[int] = None, chat_id: Optional[int] = None,
@@ -644,7 +694,7 @@ class Bot:
         if caption:
             data['text'] = caption
             
-        return await self._make_request('POST', 'messages', params=params, json=data)
+        return await self._post_messages(params, data)
 
     async def send_audio(self, audio: Union[str, BinaryIO, bytes, Dict],
                         user_id: Optional[int] = None, chat_id: Optional[int] = None,
@@ -664,7 +714,7 @@ class Bot:
         if caption:
             data['text'] = caption
             
-        return await self._make_request('POST', 'messages', params=params, json=data)
+        return await self._post_messages(params, data)
 
     async def send_document(self, document: Union[str, BinaryIO, bytes, Dict],
                            user_id: Optional[int] = None, chat_id: Optional[int] = None,
@@ -684,7 +734,7 @@ class Bot:
         if caption:
             data['text'] = caption
             
-        return await self._make_request('POST', 'messages', params=params, json=data)
+        return await self._post_messages(params, data)
     
     async def polling(self, timeout: int = 1, long_polling_timeout: int = 20, dispatcher: 'Dispatcher' = None):
         """
